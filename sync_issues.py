@@ -1,3 +1,27 @@
+원인은 노션 설정 오류가 아니라 **`sync_issues.py` 코드에 지정된 Gemini 모델(`gemini-2.5-flash`)이 신규 API 키에서 지원 종료되어 `404 NOT_FOUND` 오류로 모든 기사 분석이 거부되었기 때문**입니다.
+
+첨부하신 `5_Run issue sync script.txt` 로그에서 확인된 핵심 진단 내용은 다음과 같습니다.
+
+* **노션 DB 및 스키마 정상 연결:** 로그 첫 줄에 `[Notion DB Connected] Properties: ['사실 요약 (Fact)', '수집일시', '섹터/테마', '관심도 점수', '2차 수혜 가설 (Thesis)', '신뢰도 등급', '원본 URL', '제목']`이 출력되어 노션 토큰, DB ID, 8개 컬럼 이름과 타입은 모두 완벽하게 일치합니다.
+* **전량 실패의 직접 원인 (`404 NOT_FOUND`):** 수집된 모든 기사가 Gemini API 호출 단계에서 `"This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite"` 오류를 반환하며 `Total sector leaders added: 0`으로 종료되었습니다.
+* **함께 발견된 2가지 부수 문제:**
+* **헬스케어 RSS 차단(`403 Forbidden`):** `[fiercebiotech.com/rss/xml](https://fiercebiotech.com/rss/xml)` 피드가 봇 접근을 차단해 수집에 실패했습니다. 동일 계열(Industry Dive)로 정상 작동이 확인된 `[biopharmadive.com/feeds/news/](https://biopharmadive.com/feeds/news/)`로 교체하면 안정적으로 수집됩니다.
+* **단어 부분 일치로 인한 섹터 오분류:** 기존 코드에서 `"ai"` 키워드가 `said`나 `mailbird` 같은 영단어 내부 문자열까지 일치시켜 보안·에너지 기사가 `AI/반도체` 버킷으로 대량 쏠리는 현상이 있었습니다.
+
+
+
+
+
+---
+
+### 수정 및 실행 절차
+
+1. **브라우저 번역 해제:** 크롬 주소창 우측의 Google 번역 아이콘이 꺼져 있는지(원문 보기 상태인지) 확인합니다.
+2. **GitHub `sync_issues.py` 편집기 열기:** GitHub 저장소(`notion-issue-tracker`) → **`<> Code`** → **`sync_issues.py`** → 우측 상단 **연필(Edit this file) 아이콘**을 클릭합니다.
+3. **기존 코드 전체 삭제 후 교체:** 편집창 내부를 클릭해 `Ctrl + A` → `Delete`로 완전히 비운 뒤, 아래 코드 블록 우측 상단의 **복사 아이콘**을 눌러 붙여넣고 `Commit changes...`를 두 번 눌러 저장합니다.
+4. **수동 실행 및 노션 확인:** `Actions` → `Sync Investment Issues to Notion` → `Run workflow` → 초록색 `Run workflow`를 클릭하면 약 30~40초 후 노션 표와 보드에 섹터별 이슈 카드가 채워집니다.
+
+```python
 import os
 import re
 import time
@@ -13,10 +37,10 @@ NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
 RAW_DB_ID = os.environ["NOTION_DB_ID"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
-# URL이나 하이픈이 포함된 값이 등록되어도 32자리 DB ID만 자동 추출
 db_match = re.search(r"([0-9a-fA-F]{32})", RAW_DB_ID.replace("-", ""))
 NOTION_DB_ID = db_match.group(1) if db_match else RAW_DB_ID
 
+GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 PER_SECTOR_LIMIT = 1
 MIN_SCORE_THRESHOLD = 18.0
 
@@ -28,7 +52,7 @@ SECTOR_FEEDS = [
     ("https://www.utilitydive.com/feeds/news/", "전력망/산업재", "2등급(전문매체)", 25.0),
     ("https://www.supplychaindive.com/feeds/news/", "전력망/산업재", "2등급(전문매체)", 25.0),
     ("https://oilprice.com/rss/main", "에너지/원자재", "2등급(전문매체)", 25.0),
-    ("https://www.fiercebiotech.com/rss/xml", "헬스케어/바이오", "2등급(전문매체)", 25.0),
+    ("https://www.biopharmadive.com/feeds/news/", "헬스케어/바이오", "2등급(전문매체)", 25.0),
     ("https://www.cnbc.com/id/10000664/device/rss/rss.html", "금융/매크로", "2등급(전문매체)", 22.0),
 ]
 
@@ -39,6 +63,11 @@ SECTOR_KEYWORDS = {
     "에너지/원자재": ["oil", "gas", "drilling", "opec", "lng", "uranium", "copper", "lithium", "refinery", "pipeline", "energy"],
     "헬스케어/바이오": ["fda", "clinical", "trial", "drug", "biotech", "pharma", "oncology", "obesity", "glp-1", "approval"],
     "금융/매크로": ["fed", "rate", "inflation", "treasury", "yield", "bank", "credit", "liquidity", "tariff", "central bank"],
+}
+
+COMPILED_SECTOR_PATTERNS = {
+    sector: [re.compile(rf"\b{re.escape(kw)}\b") for kw in kws]
+    for sector, kws in SECTOR_KEYWORDS.items()
 }
 
 STOPWORDS = {
@@ -76,8 +105,8 @@ def classify_sector_by_keywords(text: str, default_sector: str = None) -> str:
     lowered = text.lower()
     best_sector = default_sector
     best_hits = 0
-    for sector, kws in SECTOR_KEYWORDS.items():
-        hits = sum(1 for kw in kws if kw in lowered)
+    for sector, patterns in COMPILED_SECTOR_PATTERNS.items():
+        hits = sum(1 for pat in patterns if pat.search(lowered))
         if hits > best_hits:
             best_hits = hits
             best_sector = sector
@@ -266,10 +295,6 @@ def normalize_text_field(value) -> str:
 
 
 def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
-    endpoint = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    )
     prompt = f"""
 다음 산업·기술·금융 뉴스를 기관 투자 리서치 관점에서 분석해 JSON으로 반환하라.
 배정 섹터 참고: {assigned_sector}
@@ -292,19 +317,33 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"responseMimeType": "application/json"},
     }
-    res = requests.post(endpoint, json=payload, timeout=30)
-    if res.status_code != 200:
-        print(f"[Gemini API Error] {res.status_code}: {res.text}")
-        res.raise_for_status()
-    raw_text = res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-    raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text)
-    parsed = json.loads(raw_text)
-    if isinstance(parsed, list):
-        parsed = parsed[0]
-    parsed["ko_title"] = normalize_text_field(parsed.get("ko_title", title))
-    parsed["fact_summary"] = normalize_text_field(parsed.get("fact_summary", ""))
-    parsed["second_order_thesis"] = normalize_text_field(parsed.get("second_order_thesis", ""))
-    return parsed
+
+    last_error = None
+    for model_name in GEMINI_MODELS:
+        endpoint = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+        )
+        for attempt in range(2):
+            res = requests.post(endpoint, json=payload, timeout=30)
+            if res.status_code == 200:
+                raw_text = res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text)
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, list):
+                    parsed = parsed[0]
+                parsed["ko_title"] = normalize_text_field(parsed.get("ko_title", title))
+                parsed["fact_summary"] = normalize_text_field(parsed.get("fact_summary", ""))
+                parsed["second_order_thesis"] = normalize_text_field(parsed.get("second_order_thesis", ""))
+                return parsed
+            if res.status_code in (429, 503) and attempt == 0:
+                time.sleep(2.5)
+                continue
+            print(f"[Gemini API Error | {model_name}] {res.status_code}: {res.text}")
+            last_error = res
+            break
+
+    last_error.raise_for_status()
 
 
 def push_to_notion(data: dict, item: dict):
@@ -388,3 +427,5 @@ def run():
 
 if __name__ == "__main__":
     run()
+
+```
