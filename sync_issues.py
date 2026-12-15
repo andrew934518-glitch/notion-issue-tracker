@@ -7,11 +7,15 @@ import requests
 import trafilatura
 from collections import defaultdict
 from email.utils import parsedate_to_datetime
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 NOTION_TOKEN = os.environ["NOTION_TOKEN"].strip()
 RAW_DB_ID = os.environ["NOTION_DB_ID"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
+
+# 선택 사항: GitHub Secrets에 등록된 경우에만 텔레그램 모닝 브리핑 발송
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 db_match = re.search(r"([0-9a-fA-F]{32})", RAW_DB_ID.replace("-", ""))
 NOTION_DB_ID = db_match.group(1) if db_match else RAW_DB_ID
@@ -19,23 +23,34 @@ NOTION_DB_ID = db_match.group(1) if db_match else RAW_DB_ID
 GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 PER_SECTOR_LIMIT = 1
 MIN_SCORE_THRESHOLD = 18.0
+DEDUP_LOOKBACK_DAYS = 5
 
 SECTOR_FEEDS = [
+    # 1. 사이버보안/양자
     ("https://www.cisa.gov/cybersecurity-advisories/all.xml", "사이버보안/양자", "1등급(공시/정부기관)", 60.0),
     ("https://www.bleepingcomputer.com/feed/", "사이버보안/양자", "2등급(전문매체)", 22.0),
     ("https://feeds.feedburner.com/TheHackersNews", "사이버보안/양자", "2등급(전문매체)", 22.0),
+    ("https://news.google.com/rss/search?q=(post-quantum+OR+PQC+OR+zero-trust)+cybersecurity+when:2d&hl=en-US&gl=US&ceid=US:en", "사이버보안/양자", "2등급(전문매체)", 23.0),
+    # 2. AI/반도체
     ("https://feeds.arstechnica.com/arstechnica/technology-lab", "AI/반도체", "2등급(전문매체)", 22.0),
+    ("https://news.google.com/rss/search?q=(hyperscaler+CapEx+OR+AI+data+center+OR+HBM+foundry)+when:2d&hl=en-US&gl=US&ceid=US:en", "AI/반도체", "2등급(전문매체)", 23.0),
+    # 3. 전력망/산업재
     ("https://www.utilitydive.com/feeds/news/", "전력망/산업재", "2등급(전문매체)", 25.0),
     ("https://www.supplychaindive.com/feeds/news/", "전력망/산업재", "2등급(전문매체)", 25.0),
+    ("https://news.google.com/rss/search?q=(transformer+OR+HVDC+OR+substation)+power+grid+when:2d&hl=en-US&gl=US&ceid=US:en", "전력망/산업재", "2등급(전문매체)", 23.0),
+    # 4. 에너지/원자재
     ("https://oilprice.com/rss/main", "에너지/원자재", "2등급(전문매체)", 25.0),
+    ("https://news.google.com/rss/search?q=(uranium+OR+copper+supply+OR+LNG+export)+energy+when:2d&hl=en-US&gl=US&ceid=US:en", "에너지/원자재", "2등급(전문매체)", 23.0),
+    # 5. 헬스케어/바이오
     ("https://www.biopharmadive.com/feeds/news/", "헬스케어/바이오", "2등급(전문매체)", 25.0),
+    # 6. 금융/매크로
     ("https://www.cnbc.com/id/10000664/device/rss/rss.html", "금융/매크로", "2등급(전문매체)", 22.0),
 ]
 
 SECTOR_KEYWORDS = {
-    "사이버보안/양자": ["breach", "hack", "cyber", "ransomware", "zero-day", "vulnerability", "air-gap", "quantum", "encryption", "security"],
-    "AI/반도체": ["ai", "gpu", "semiconductor", "chip", "foundry", "data center", "llm", "compute", "hpc", "nvidia", "tsmc"],
-    "전력망/산업재": ["grid", "transformer", "power", "utility", "transmission", "nuclear", "supply chain", "defense", "robotics", "manufacturing"],
+    "사이버보안/양자": ["breach", "hack", "cyber", "ransomware", "zero-day", "vulnerability", "air-gap", "quantum", "post-quantum", "encryption", "security"],
+    "AI/반도체": ["ai", "gpu", "semiconductor", "chip", "foundry", "data center", "hyperscaler", "hbm", "llm", "compute", "hpc", "nvidia", "tsmc"],
+    "전력망/산업재": ["grid", "transformer", "hvdc", "substation", "power", "utility", "transmission", "nuclear", "supply chain", "defense", "robotics", "manufacturing"],
     "에너지/원자재": ["oil", "gas", "drilling", "opec", "lng", "uranium", "copper", "lithium", "refinery", "pipeline", "energy"],
     "헬스케어/바이오": ["fda", "clinical", "trial", "drug", "biotech", "pharma", "oncology", "obesity", "glp-1", "approval"],
     "금융/매크로": ["fed", "rate", "inflation", "treasury", "yield", "bank", "credit", "liquidity", "tariff", "central bank"],
@@ -48,7 +63,8 @@ COMPILED_SECTOR_PATTERNS = {
 
 STOPWORDS = {
     "the", "a", "an", "to", "for", "of", "in", "on", "and", "with",
-    "is", "are", "as", "by", "new", "how", "why", "what", "from", "after"
+    "is", "are", "as", "by", "new", "how", "why", "what", "from", "after",
+    "says", "report", "news", "update", "market", "global", "million", "billion"
 }
 
 NOTION_HEADERS = {
@@ -75,6 +91,68 @@ def verify_notion_connection():
 def tokenize(text: str) -> set:
     words = re.findall(r"[a-z0-9]{3,}", text.lower())
     return {w for w in words if w not in STOPWORDS}
+
+
+def extract_entity_tokens(text: str) -> set:
+    raw = re.findall(r"\b(?:[A-Z][a-zA-Z0-9-]{2,}|[A-Z0-9]{2,}|\d{3,})\b", text)
+    ignore = {"THE", "AND", "FOR", "WITH", "NEW", "CEO", "CFO", "USA", "API", "RSS"}
+    return {tok.lower() for tok in raw if tok.upper() not in ignore}
+
+
+def load_recent_notion_context(days: int = DEDUP_LOOKBACK_DAYS) -> tuple:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    query_url = f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query"
+    payload = {
+        "filter": {"property": "수집일시", "date": {"on_or_after": cutoff}},
+        "page_size": 100,
+    }
+    res = requests.post(query_url, headers=NOTION_HEADERS, json=payload, timeout=15)
+    if res.status_code != 200:
+        print(f"[Recent Notion Query Warning] {res.status_code}: {res.text}")
+        return set(), []
+
+    recent_urls = set()
+    recent_entity_sets = []
+    for page in res.json().get("results", []):
+        props = page.get("properties", {})
+        url_val = props.get("원본 URL", {}).get("url")
+        if url_val:
+            recent_urls.add(url_val.strip())
+
+        title_arr = props.get("제목", {}).get("title", [])
+        fact_arr = props.get("사실 요약 (Fact)", {}).get("rich_text", [])
+        combined_text = (
+            "".join(t.get("plain_text", "") for t in title_arr)
+            + " "
+            + "".join(t.get("plain_text", "") for t in fact_arr)
+        )
+        entities = extract_entity_tokens(combined_text)
+        if entities:
+            recent_entity_sets.append(entities)
+
+    print(f"[Dedup Cache Loaded] Recent URLs: {len(recent_urls)}, Entity Profiles: {len(recent_entity_sets)}")
+    return recent_urls, recent_entity_sets
+
+
+def is_duplicate_issue(url: str, title: str, recent_urls: set, recent_entity_sets: list) -> bool:
+    if url in recent_urls:
+        return True
+
+    candidate_entities = extract_entity_tokens(title)
+    if len(candidate_entities) >= 2:
+        for past_entities in recent_entity_sets:
+            overlap = candidate_entities & past_entities
+            if len(overlap) >= 2:
+                jaccard = len(overlap) / len(candidate_entities | past_entities)
+                if jaccard >= 0.30:
+                    return True
+
+    query_url = f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query"
+    payload = {"filter": {"property": "원본 URL", "url": {"equals": url}}}
+    res = requests.post(query_url, headers=NOTION_HEADERS, json=payload, timeout=15)
+    if res.status_code == 200 and len(res.json().get("results", [])) > 0:
+        return True
+    return False
 
 
 def classify_sector_by_keywords(text: str, default_sector: str = None) -> str:
@@ -241,16 +319,6 @@ def group_and_rank_by_sector(candidates: list) -> dict:
     return sector_buckets
 
 
-def is_duplicate_in_notion(url: str) -> bool:
-    query_url = f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query"
-    payload = {"filter": {"property": "원본 URL", "url": {"equals": url}}}
-    res = requests.post(query_url, headers=NOTION_HEADERS, json=payload, timeout=15)
-    if res.status_code != 200:
-        print(f"[Notion Query Error] {res.status_code}: {res.text}")
-        res.raise_for_status()
-    return len(res.json().get("results", [])) > 0
-
-
 def extract_full_text(url: str, fallback: str) -> str:
     try:
         downloaded = trafilatura.fetch_url(url)
@@ -270,12 +338,29 @@ def normalize_text_field(value) -> str:
     return str(value or "")
 
 
+def format_ticker_field(direct: str, related: str) -> str:
+    d = direct.strip()
+    r = related.strip()
+    invalid = {"", "없음", "none", "n/a", "null", "해당 없음"}
+    has_d = d.lower() not in invalid
+    has_r = r.lower() not in invalid
+
+    if has_d and has_r:
+        return f"[직접] {d} / [연관] {r}"
+    if has_d:
+        return f"[직접] {d}"
+    if has_r:
+        return f"[연관] {r}"
+    return "매크로/비상장"
+
+
 def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
     prompt = f"""
 다음 산업·기술·금융 뉴스를 기관 투자 리서치 관점에서 분석해 JSON으로 반환하라.
 배정 섹터 참고: {assigned_sector}
 단순 소비자 제품 리뷰, 가십, 일상 시황 중계는 is_relevant를 false로 설정하라.
-반드시 원문에 명시된 객관적 사실과 추론된 2차 투자 가설을 엄격히 구분하고, 근거 없는 개별 종목명 단정은 피하라.
+원문에 확인된 객관적 사실과 추론된 투자 논리를 엄격히 구분하라.
+티커 추출 시 비상장 스타트업이나 동명이인 기업에 잘못된 티커를 절대 부여하지 말고, 확실한 상장사만 표기하라.
 
 제목: {title}
 본문: {body}
@@ -284,8 +369,12 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
 {{
   "is_relevant": true,
   "ko_title": "핵심 사건과 산업적 의미를 요약한 한국어 제목 (40자 이내)",
-  "fact_summary": "원문에서 확인된 객관적 사실 3줄 개조식 요약 (단일 문자열)",
-  "second_order_thesis": "이 사건으로 반사이익, 설비투자(CapEx) 증액, 대체 기술 수요가 발생할 2차 밸류체인 가설 (단일 문자열)",
+  "direct_tickers": "원문에 직접 언급된 상장사 티커와 기업명 (예: NVDA(엔비디아), CRWD(크라우드스트라이크) / 없으면 없음)",
+  "related_tickers": "병목 노드 및 2차 밸류체인 핵심 상장사 티커 최대 3개 (예: VRT(버티브), ETN(이튼) / 없으면 없음)",
+  "fact_summary": "원문에서 확인된 객관적 사실 3줄 개조식 요약 (중요 고유명사·수치는 원문 표기 병기, 단일 문자열)",
+  "catalyst_type": "수요 견인 | 공급 병목 | 규제 강제 중 택1",
+  "bottleneck_node": "이 사건으로 가격 결정력이나 설비투자(CapEx) 수혜가 집중되는 구체적 밸류체인 병목 구간 (1문장)",
+  "falsification_condition": "이 투자 가설을 폐기해야 하는 핵심 반대 시그널 또는 리스크 요인 (1문장)",
   "sector": "사이버보안/양자 | AI/반도체 | 전력망/산업재 | 에너지/원자재 | 헬스케어/바이오 | 금융/매크로 | 기타 중 택1"
 }}
 """
@@ -308,10 +397,28 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
                 parsed = json.loads(raw_text)
                 if isinstance(parsed, list):
                     parsed = parsed[0]
-                parsed["ko_title"] = normalize_text_field(parsed.get("ko_title", title))
-                parsed["fact_summary"] = normalize_text_field(parsed.get("fact_summary", ""))
-                parsed["second_order_thesis"] = normalize_text_field(parsed.get("second_order_thesis", ""))
-                return parsed
+
+                ko_title = normalize_text_field(parsed.get("ko_title", title))
+                direct_tickers = normalize_text_field(parsed.get("direct_tickers", "없음"))
+                related_tickers = normalize_text_field(parsed.get("related_tickers", "없음"))
+                fact_summary = normalize_text_field(parsed.get("fact_summary", ""))
+                catalyst = normalize_text_field(parsed.get("catalyst_type", "수요 견인"))
+                bottleneck = normalize_text_field(parsed.get("bottleneck_node", ""))
+                falsification = normalize_text_field(parsed.get("falsification_condition", ""))
+
+                structured_thesis = (
+                    f"[카탈리스트] {catalyst}\n"
+                    f"[병목 노드] {bottleneck}\n"
+                    f"[반증 조건] {falsification}"
+                )
+                return {
+                    "is_relevant": bool(parsed.get("is_relevant", True)),
+                    "ko_title": ko_title,
+                    "tickers": format_ticker_field(direct_tickers, related_tickers),
+                    "fact_summary": fact_summary,
+                    "second_order_thesis": structured_thesis,
+                    "sector": parsed.get("sector", assigned_sector),
+                }
             if res.status_code in (429, 503) and attempt == 0:
                 time.sleep(2.5)
                 continue
@@ -322,7 +429,7 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
     last_error.raise_for_status()
 
 
-def push_to_notion(data: dict, item: dict):
+def push_to_notion(data: dict, item: dict) -> str:
     allowed_sectors = {
         "사이버보안/양자", "AI/반도체", "전력망/산업재",
         "에너지/원자재", "헬스케어/바이오", "금융/매크로", "기타"
@@ -333,6 +440,7 @@ def push_to_notion(data: dict, item: dict):
         "parent": {"database_id": NOTION_DB_ID},
         "properties": {
             "제목": {"title": [{"text": {"content": data["ko_title"][:100]}}]},
+            "관련 티커": {"rich_text": [{"text": {"content": data["tickers"][:500]}}]},
             "관심도 점수": {"number": item["score"]},
             "사실 요약 (Fact)": {"rich_text": [{"text": {"content": data["fact_summary"][:1900]}}]},
             "2차 수혜 가설 (Thesis)": {"rich_text": [{"text": {"content": data["second_order_thesis"][:1900]}}]},
@@ -345,7 +453,17 @@ def push_to_notion(data: dict, item: dict):
             {
                 "object": "block",
                 "type": "heading_3",
-                "heading_3": {"rich_text": [{"text": {"content": "1. 검증된 사실 요약 (Fact)"}}]},
+                "heading_3": {"rich_text": [{"text": {"content": "1. 관련 상장사 및 티커 (Tickers)"}}]},
+            },
+            {
+                "object": "block",
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"text": {"content": data["tickers"][:500]}}]},
+            },
+            {
+                "object": "block",
+                "type": "heading_3",
+                "heading_3": {"rich_text": [{"text": {"content": "2. 검증된 사실 요약 (Fact)"}}]},
             },
             {
                 "object": "block",
@@ -355,7 +473,7 @@ def push_to_notion(data: dict, item: dict):
             {
                 "object": "block",
                 "type": "heading_3",
-                "heading_3": {"rich_text": [{"text": {"content": "2. 2차 파급효과 및 밸류체인 가설 (Thesis)"}}]},
+                "heading_3": {"rich_text": [{"text": {"content": "3. 기관형 투자 메모 (Thesis & Falsification)"}}]},
             },
             {
                 "object": "block",
@@ -368,37 +486,81 @@ def push_to_notion(data: dict, item: dict):
     if res.status_code != 200:
         print(f"[Notion Insert Error] {res.status_code}: {res.text}")
         res.raise_for_status()
+    return res.json().get("url", "")
+
+
+def send_telegram_briefing(added_records: list):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID or not added_records:
+        return
+
+    today_kst = (datetime.now(timezone.utc) + timedelta(hours=9)).strftime("%Y-%m-%d")
+    lines = [f"[모닝 섹터 이슈 브리핑 | {today_kst}]", ""]
+    for rec in added_records:
+        lines.append(f"• [{rec['sector']}] {rec['ko_title']}")
+        lines.append(f"  티커: {rec['tickers']} | 점수: {rec['score']}")
+        if rec["notion_url"]:
+            lines.append(f"  노션: {rec['notion_url']}")
+
+    endpoint = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": "\n".join(lines)[:4000],
+        "disable_web_page_preview": True,
+    }
+    try:
+        res = requests.post(endpoint, json=payload, timeout=15)
+        if res.status_code == 200:
+            print("[Telegram Briefing Sent]")
+        else:
+            print(f"[Telegram Warning] {res.status_code}: {res.text}")
+    except Exception as e:
+        print(f"[Telegram Error] {e}")
 
 
 def run():
     verify_notion_connection()
+    recent_urls, recent_entity_sets = load_recent_notion_context()
     raw_candidates = fetch_hacker_news_candidates() + fetch_rss_candidates()
     sector_buckets = group_and_rank_by_sector(raw_candidates)
 
-    total_added = 0
+    added_records = []
     for sector, items in sector_buckets.items():
         sector_added = 0
         for item in items:
             if sector_added >= PER_SECTOR_LIMIT:
                 break
             try:
-                if is_duplicate_in_notion(item["url"]):
+                if is_duplicate_issue(item["url"], item["title"], recent_urls, recent_entity_sets):
+                    print(f"[{sector} | Skipped Duplicate] {item['title']}")
                     continue
                 full_body = extract_full_text(item["url"], item["summary"])
                 analyzed = analyze_issue(item["title"], full_body, sector)
                 if not analyzed.get("is_relevant", True):
                     print(f"[{sector} | Skipped Irrelevant] {item['title']}")
                     continue
-                push_to_notion(analyzed, item)
+
+                notion_url = push_to_notion(analyzed, item)
+                recent_urls.add(item["url"])
+                new_entities = extract_entity_tokens(f"{item['title']} {analyzed['fact_summary']}")
+                if new_entities:
+                    recent_entity_sets.append(new_entities)
+
                 sector_added += 1
-                total_added += 1
-                print(f"[{sector} Top 1 | Score {item['score']}] {analyzed['ko_title']}")
+                added_records.append({
+                    "sector": sector,
+                    "ko_title": analyzed["ko_title"],
+                    "tickers": analyzed["tickers"],
+                    "score": item["score"],
+                    "notion_url": notion_url,
+                })
+                print(f"[{sector} Top 1 | Score {item['score']}] {analyzed['ko_title']} -> {analyzed['tickers']}")
                 time.sleep(0.4)
             except Exception as e:
                 print(f"[{sector} | Item Error] {item['url']}: {e}")
                 continue
 
-    print(f"Sync completed. Total sector leaders added: {total_added}")
+    send_telegram_briefing(added_records)
+    print(f"Sync completed. Total sector leaders added: {len(added_records)}")
 
 
 if __name__ == "__main__":
