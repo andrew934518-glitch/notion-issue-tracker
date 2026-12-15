@@ -26,24 +26,33 @@ MIN_SCORE_THRESHOLD = 18.0
 DEDUP_LOOKBACK_DAYS = 5
 
 SECTOR_FEEDS = [
-    # 1. 사이버보안/양자
+    # 1. 사이버보안/양자 (1등급: CISA)
     ("https://www.cisa.gov/cybersecurity-advisories/all.xml", "사이버보안/양자", "1등급(공시/정부기관)", 60.0),
     ("https://www.bleepingcomputer.com/feed/", "사이버보안/양자", "2등급(전문매체)", 22.0),
     ("https://feeds.feedburner.com/TheHackersNews", "사이버보안/양자", "2등급(전문매체)", 22.0),
     ("https://news.google.com/rss/search?q=(post-quantum+OR+PQC+OR+zero-trust)+cybersecurity+when:2d&hl=en-US&gl=US&ceid=US:en", "사이버보안/양자", "2등급(전문매체)", 23.0),
+
     # 2. AI/반도체
     ("https://feeds.arstechnica.com/arstechnica/technology-lab", "AI/반도체", "2등급(전문매체)", 22.0),
     ("https://news.google.com/rss/search?q=(hyperscaler+CapEx+OR+AI+data+center+OR+HBM+foundry)+when:2d&hl=en-US&gl=US&ceid=US:en", "AI/반도체", "2등급(전문매체)", 23.0),
-    # 3. 전력망/산업재
+
+    # 3. 전력망/산업재 (1등급: 미국 에너지부 DOE)
+    ("https://www.energy.gov/rss/articles.xml", "전력망/산업재", "1등급(공시/정부기관)", 60.0),
     ("https://www.utilitydive.com/feeds/news/", "전력망/산업재", "2등급(전문매체)", 25.0),
     ("https://www.supplychaindive.com/feeds/news/", "전력망/산업재", "2등급(전문매체)", 25.0),
     ("https://news.google.com/rss/search?q=(transformer+OR+HVDC+OR+substation)+power+grid+when:2d&hl=en-US&gl=US&ceid=US:en", "전력망/산업재", "2등급(전문매체)", 23.0),
-    # 4. 에너지/원자재
+
+    # 4. 에너지/원자재 (1등급: 미국 에너지정보청 EIA)
+    ("https://www.eia.gov/rss/todayinenergy.xml", "에너지/원자재", "1등급(공시/정부기관)", 60.0),
     ("https://oilprice.com/rss/main", "에너지/원자재", "2등급(전문매체)", 25.0),
     ("https://news.google.com/rss/search?q=(uranium+OR+copper+supply+OR+LNG+export)+energy+when:2d&hl=en-US&gl=US&ceid=US:en", "에너지/원자재", "2등급(전문매체)", 23.0),
-    # 5. 헬스케어/바이오
+
+    # 5. 헬스케어/바이오 (1등급: 미국 식품의약국 FDA)
+    ("https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/press-releases/rss.xml", "헬스케어/바이오", "1등급(공시/정부기관)", 60.0),
     ("https://www.biopharmadive.com/feeds/news/", "헬스케어/바이오", "2등급(전문매체)", 25.0),
-    # 6. 금융/매크로
+
+    # 6. 금융/매크로 (1등급: 미국 연방준비제도 Fed)
+    ("https://www.federalreserve.gov/feeds/press_all.xml", "금융/매크로", "1등급(공시/정부기관)", 60.0),
     ("https://www.cnbc.com/id/10000664/device/rss/rss.html", "금융/매크로", "2등급(전문매체)", 22.0),
 ]
 
@@ -51,9 +60,9 @@ SECTOR_KEYWORDS = {
     "사이버보안/양자": ["breach", "hack", "cyber", "ransomware", "zero-day", "vulnerability", "air-gap", "quantum", "post-quantum", "encryption", "security"],
     "AI/반도체": ["ai", "gpu", "semiconductor", "chip", "foundry", "data center", "hyperscaler", "hbm", "llm", "compute", "hpc", "nvidia", "tsmc"],
     "전력망/산업재": ["grid", "transformer", "hvdc", "substation", "power", "utility", "transmission", "nuclear", "supply chain", "defense", "robotics", "manufacturing"],
-    "에너지/원자재": ["oil", "gas", "drilling", "opec", "lng", "uranium", "copper", "lithium", "refinery", "pipeline", "energy"],
-    "헬스케어/바이오": ["fda", "clinical", "trial", "drug", "biotech", "pharma", "oncology", "obesity", "glp-1", "approval"],
-    "금융/매크로": ["fed", "rate", "inflation", "treasury", "yield", "bank", "credit", "liquidity", "tariff", "central bank"],
+    "에너지/원자재": ["oil", "gas", "drilling", "opec", "lng", "uranium", "copper", "lithium", "refinery", "pipeline", "energy", "crude"],
+    "헬스케어/바이오": ["fda", "clinical", "trial", "drug", "biotech", "pharma", "oncology", "obesity", "glp-1", "approval", "therapy"],
+    "금융/매크로": ["fed", "fomc", "rate", "inflation", "treasury", "yield", "bank", "credit", "liquidity", "tariff", "central bank", "reserve"],
 }
 
 COMPILED_SECTOR_PATTERNS = {
@@ -95,7 +104,7 @@ def tokenize(text: str) -> set:
 
 def extract_entity_tokens(text: str) -> set:
     raw = re.findall(r"\b(?:[A-Z][a-zA-Z0-9-]{2,}|[A-Z0-9]{2,}|\d{3,})\b", text)
-    ignore = {"THE", "AND", "FOR", "WITH", "NEW", "CEO", "CFO", "USA", "API", "RSS"}
+    ignore = {"THE", "AND", "FOR", "WITH", "NEW", "CEO", "CFO", "USA", "API", "RSS", "FDA", "EIA", "DOE", "FED"}
     return {tok.lower() for tok in raw if tok.upper() not in ignore}
 
 
@@ -153,6 +162,12 @@ def is_duplicate_issue(url: str, title: str, recent_urls: set, recent_entity_set
     if res.status_code == 200 and len(res.json().get("results", [])) > 0:
         return True
     return False
+
+
+def count_keyword_hits(text: str, sector: str) -> int:
+    lowered = text.lower()
+    patterns = COMPILED_SECTOR_PATTERNS.get(sector, [])
+    return sum(1 for pat in patterns if pat.search(lowered))
 
 
 def classify_sector_by_keywords(text: str, default_sector: str = None) -> str:
@@ -252,6 +267,10 @@ def fetch_rss_candidates() -> list:
                 continue
 
             text_blob = f"{title} {summary}"
+            # 1등급 정부기관 피드는 단순 행정 공지를 배제하기 위해 핵심 키워드 1개 이상 일치 필수
+            if "1등급" in trust_level and count_keyword_hits(text_blob, default_sector) == 0:
+                continue
+
             sector = classify_sector_by_keywords(text_blob, default_sector=default_sector)
 
             candidates.append({
@@ -338,20 +357,80 @@ def normalize_text_field(value) -> str:
     return str(value or "")
 
 
-def format_ticker_field(direct: str, related: str) -> str:
-    d = direct.strip()
-    r = related.strip()
-    invalid = {"", "없음", "none", "n/a", "null", "해당 없음"}
-    has_d = d.lower() not in invalid
-    has_r = r.lower() not in invalid
+def build_chart_url(raw_ticker: str) -> str:
+    cleaned = re.sub(r"[^A-Z0-9.-]", "", raw_ticker.strip().upper())
+    if not cleaned:
+        return ""
+    # 한국 6자리 종목코드 처리 (예: 005930 또는 005930.KS -> KRX-005930)
+    kr_match = re.match(r"^(\d{6})(?:\.(?:KS|KQ))?$", cleaned)
+    if kr_match:
+        return f"https://www.tradingview.com/symbols/KRX-{kr_match.group(1)}/"
+    # 미국·글로벌 티커 처리 (클래스 주식 점(.)은 하이픈(-)으로 변환)
+    tv_symbol = cleaned.replace(".", "-")
+    return f"https://www.tradingview.com/symbols/{tv_symbol}/"
 
-    if has_d and has_r:
-        return f"[직접] {d} / [연관] {r}"
-    if has_d:
-        return f"[직접] {d}"
-    if has_r:
-        return f"[연관] {r}"
-    return "매크로/비상장"
+
+def normalize_ticker_items(raw_list) -> list:
+    if not isinstance(raw_list, list):
+        return []
+    invalid_tokens = {"", "NONE", "N/A", "NULL", "없음", "해당없음"}
+    normalized = []
+    seen = set()
+    for entry in raw_list[:3]:
+        if not isinstance(entry, dict):
+            continue
+        raw_t = str(entry.get("ticker", "")).strip().upper()
+        clean_t = re.sub(r"[^A-Z0-9.-]", "", raw_t)
+        name = str(entry.get("name", "")).strip()
+        if not clean_t or clean_t in invalid_tokens or len(clean_t) > 12:
+            continue
+        if clean_t in seen:
+            continue
+        chart_url = build_chart_url(clean_t)
+        if not chart_url:
+            continue
+        seen.add(clean_t)
+        label = f"{clean_t}({name})" if name else clean_t
+        normalized.append({"ticker": clean_t, "label": label, "url": chart_url})
+    return normalized
+
+
+def build_ticker_outputs(direct_raw, related_raw) -> tuple:
+    direct_items = normalize_ticker_items(direct_raw)
+    related_items = normalize_ticker_items(related_raw)
+
+    if not direct_items and not related_items:
+        plain = "매크로/비상장"
+        rich_text = [{"type": "text", "text": {"content": plain}}]
+        return rich_text, plain
+
+    rich_text = []
+    plain_parts = []
+
+    if direct_items:
+        rich_text.append({"type": "text", "text": {"content": "[직접] "}})
+        for idx, item in enumerate(direct_items):
+            if idx > 0:
+                rich_text.append({"type": "text", "text": {"content": ", "}})
+            rich_text.append({
+                "type": "text",
+                "text": {"content": item["label"], "link": {"url": item["url"]}},
+            })
+        plain_parts.append("[직접] " + ", ".join(i["label"] for i in direct_items))
+
+    if related_items:
+        prefix = " / [연관] " if direct_items else "[연관] "
+        rich_text.append({"type": "text", "text": {"content": prefix}})
+        for idx, item in enumerate(related_items):
+            if idx > 0:
+                rich_text.append({"type": "text", "text": {"content": ", "}})
+            rich_text.append({
+                "type": "text",
+                "text": {"content": item["label"], "link": {"url": item["url"]}},
+            })
+        plain_parts.append("[연관] " + ", ".join(i["label"] for i in related_items))
+
+    return rich_text, " / ".join(plain_parts)
 
 
 def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
@@ -360,7 +439,7 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
 배정 섹터 참고: {assigned_sector}
 단순 소비자 제품 리뷰, 가십, 일상 시황 중계는 is_relevant를 false로 설정하라.
 원문에 확인된 객관적 사실과 추론된 투자 논리를 엄격히 구분하라.
-티커 추출 시 비상장 스타트업이나 동명이인 기업에 잘못된 티커를 절대 부여하지 말고, 확실한 상장사만 표기하라.
+티커 추출 시 비상장 스타트업이나 동명이인 기업에 잘못된 티커를 절대 부여하지 말고, 확실한 상장사만 객체 배열로 반환하라.
 
 제목: {title}
 본문: {body}
@@ -369,8 +448,13 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
 {{
   "is_relevant": true,
   "ko_title": "핵심 사건과 산업적 의미를 요약한 한국어 제목 (40자 이내)",
-  "direct_tickers": "원문에 직접 언급된 상장사 티커와 기업명 (예: NVDA(엔비디아), CRWD(크라우드스트라이크) / 없으면 없음)",
-  "related_tickers": "병목 노드 및 2차 밸류체인 핵심 상장사 티커 최대 3개 (예: VRT(버티브), ETN(이튼) / 없으면 없음)",
+  "direct_tickers": [
+    {{"ticker": "NVDA", "name": "엔비디아"}}
+  ],
+  "related_tickers": [
+    {{"ticker": "VRT", "name": "버티브"}},
+    {{"ticker": "ETN", "name": "이튼"}}
+  ],
   "fact_summary": "원문에서 확인된 객관적 사실 3줄 개조식 요약 (중요 고유명사·수치는 원문 표기 병기, 단일 문자열)",
   "catalyst_type": "수요 견인 | 공급 병목 | 규제 강제 중 택1",
   "bottleneck_node": "이 사건으로 가격 결정력이나 설비투자(CapEx) 수혜가 집중되는 구체적 밸류체인 병목 구간 (1문장)",
@@ -399,8 +483,10 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
                     parsed = parsed[0]
 
                 ko_title = normalize_text_field(parsed.get("ko_title", title))
-                direct_tickers = normalize_text_field(parsed.get("direct_tickers", "없음"))
-                related_tickers = normalize_text_field(parsed.get("related_tickers", "없음"))
+                tickers_rich_text, tickers_plain = build_ticker_outputs(
+                    parsed.get("direct_tickers", []),
+                    parsed.get("related_tickers", []),
+                )
                 fact_summary = normalize_text_field(parsed.get("fact_summary", ""))
                 catalyst = normalize_text_field(parsed.get("catalyst_type", "수요 견인"))
                 bottleneck = normalize_text_field(parsed.get("bottleneck_node", ""))
@@ -414,7 +500,8 @@ def analyze_issue(title: str, body: str, assigned_sector: str) -> dict:
                 return {
                     "is_relevant": bool(parsed.get("is_relevant", True)),
                     "ko_title": ko_title,
-                    "tickers": format_ticker_field(direct_tickers, related_tickers),
+                    "tickers_rich_text": tickers_rich_text,
+                    "tickers_plain": tickers_plain,
                     "fact_summary": fact_summary,
                     "second_order_thesis": structured_thesis,
                     "sector": parsed.get("sector", assigned_sector),
@@ -440,7 +527,7 @@ def push_to_notion(data: dict, item: dict) -> str:
         "parent": {"database_id": NOTION_DB_ID},
         "properties": {
             "제목": {"title": [{"text": {"content": data["ko_title"][:100]}}]},
-            "관련 티커": {"rich_text": [{"text": {"content": data["tickers"][:500]}}]},
+            "관련 티커": {"rich_text": data["tickers_rich_text"]},
             "관심도 점수": {"number": item["score"]},
             "사실 요약 (Fact)": {"rich_text": [{"text": {"content": data["fact_summary"][:1900]}}]},
             "2차 수혜 가설 (Thesis)": {"rich_text": [{"text": {"content": data["second_order_thesis"][:1900]}}]},
@@ -453,12 +540,12 @@ def push_to_notion(data: dict, item: dict) -> str:
             {
                 "object": "block",
                 "type": "heading_3",
-                "heading_3": {"rich_text": [{"text": {"content": "1. 관련 상장사 및 티커 (Tickers)"}}]},
+                "heading_3": {"rich_text": [{"text": {"content": "1. 관련 상장사 및 차트 링크 (Tickers)"}}]},
             },
             {
                 "object": "block",
                 "type": "paragraph",
-                "paragraph": {"rich_text": [{"text": {"content": data["tickers"][:500]}}]},
+                "paragraph": {"rich_text": data["tickers_rich_text"]},
             },
             {
                 "object": "block",
@@ -549,11 +636,11 @@ def run():
                 added_records.append({
                     "sector": sector,
                     "ko_title": analyzed["ko_title"],
-                    "tickers": analyzed["tickers"],
+                    "tickers": analyzed["tickers_plain"],
                     "score": item["score"],
                     "notion_url": notion_url,
                 })
-                print(f"[{sector} Top 1 | Score {item['score']}] {analyzed['ko_title']} -> {analyzed['tickers']}")
+                print(f"[{sector} Top 1 | Score {item['score']}] {analyzed['ko_title']} -> {analyzed['tickers_plain']}")
                 time.sleep(0.4)
             except Exception as e:
                 print(f"[{sector} | Item Error] {item['url']}: {e}")
